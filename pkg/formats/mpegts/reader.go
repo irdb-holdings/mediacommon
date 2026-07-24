@@ -407,6 +407,9 @@ func (r *Reader) OnDataMPEG1Audio(track *Track, cb ReaderOnDataMPEG1AudioFunc) {
 }
 
 // OnDataAC3 sets a callback that is called when data from an AC-3 track is received.
+// A PES packet may contain multiple AC-3 sync frames concatenated together
+// (common in broadcast MPEG-TS muxers); the callback is invoked once per frame,
+// with the PTS advanced by the frame duration.
 func (r *Reader) OnDataAC3(track *Track, cb ReaderOnDataAC3Func) {
 	r.onData[track.PID] = func(pts int64, dts int64, data []byte) error {
 		if pts != dts {
@@ -414,20 +417,34 @@ func (r *Reader) OnDataAC3(track *Track, cb ReaderOnDataAC3Func) {
 			return nil
 		}
 
-		var syncInfo ac3.SyncInfo
-		err := syncInfo.Unmarshal(data)
-		if err != nil {
-			r.onDecodeError(err)
-			return nil
-		}
-		size := syncInfo.FrameSize()
+		i := 0
+		for len(data) > 0 {
+			var syncInfo ac3.SyncInfo
+			err := syncInfo.Unmarshal(data)
+			if err != nil {
+				r.onDecodeError(err)
+				return nil
+			}
+			size := syncInfo.FrameSize()
 
-		if size != len(data) {
-			r.onDecodeError(fmt.Errorf("unexpected frame size: got %d, expected %d", len(data), size))
-			return nil
+			if size > len(data) {
+				r.onDecodeError(fmt.Errorf("buffer is too short"))
+				return nil
+			}
+
+			var frame []byte
+			frame, data = data[:size], data[size:]
+
+			framePTS := pts + int64(i)*ac3.SamplesPerFrame*90000/int64(syncInfo.SampleRate())
+
+			err = cb(framePTS, frame)
+			if err != nil {
+				return err
+			}
+			i++
 		}
 
-		return cb(pts, data)
+		return nil
 	}
 }
 

@@ -2102,3 +2102,72 @@ func FuzzReader(f *testing.F) {
 		require.NotZero(t, len(r.Tracks()))
 	})
 }
+
+func TestReaderAC3MultipleFramesPerPES(t *testing.T) {
+	// AC-3 sync frame: 48 kHz (fscod=0), frmsizecod=28 -> 1536 bytes
+	frame := make([]byte, 1536)
+	frame[0] = 0x0B
+	frame[1] = 0x77
+	frame[4] = 28
+
+	// concatenate 5 sync frames into a single PES payload,
+	// as broadcast MPEG-TS muxers commonly do
+	var payload []byte
+	for range [5]struct{}{} {
+		payload = append(payload, frame...)
+	}
+
+	var buf bytes.Buffer
+	mux := astits.NewMuxer(context.Background(), &buf)
+	err := mux.AddElementaryStream(astits.PMTElementaryStream{
+		ElementaryPID: 123,
+		StreamType:    astits.StreamTypeAC3Audio,
+	})
+	require.NoError(t, err)
+	mux.SetPCRPID(123)
+
+	_, err = mux.WriteData(&astits.MuxerData{
+		PID: 123,
+		PES: &astits.PESData{
+			Header: &astits.PESHeader{
+				OptionalHeader: &astits.PESOptionalHeader{
+					MarkerBits:      2,
+					PTSDTSIndicator: astits.PTSDTSIndicatorOnlyPTS,
+					PTS:             &astits.ClockReference{Base: 90000},
+				},
+				StreamID: streamIDAudio,
+			},
+			Data: payload,
+		},
+	})
+	require.NoError(t, err)
+
+	r, err := NewReader(bytes.NewReader(buf.Bytes()))
+	require.NoError(t, err)
+
+	var pts []int64
+	var sizes []int
+
+	r.OnDataAC3(r.Tracks()[0], func(p int64, fr []byte) error {
+		pts = append(pts, p)
+		sizes = append(sizes, len(fr))
+		return nil
+	})
+
+	r.OnDecodeError(func(err error) {
+		t.Errorf("unexpected decode error: %v", err)
+	})
+
+	for {
+		err = r.Read()
+		if err != nil {
+			require.ErrorIs(t, io.EOF, err)
+			break
+		}
+	}
+
+	// one callback per frame, PTS advanced by the frame duration
+	// (1536 samples at 48 kHz = 2880 ticks of the 90 kHz clock)
+	require.Equal(t, []int64{90000, 92880, 95760, 98640, 101520}, pts)
+	require.Equal(t, []int{1536, 1536, 1536, 1536, 1536}, sizes)
+}
